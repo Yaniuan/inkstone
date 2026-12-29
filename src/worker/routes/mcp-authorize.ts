@@ -18,6 +18,9 @@ import {
   isMcpEnabled,
   MCP_SCOPES,
   MCP_SUPPORTED_SCOPES,
+  resolveMcpRequestedScopes,
+  type McpPreferences,
+  type McpScopeResolution,
 } from '../mcp/settings'
 
 const CSRF_COOKIE = 'inkstone_mcp_csrf'
@@ -30,14 +33,14 @@ mcpAuthorizeRoutes.get('/authorize', async (c) => {
   const localeRedirect = applyLocalePreference(c)
   if (localeRedirect) return localeRedirect
   const locale = authorizationLocale(c)
-  const parsed = await parseAuthorization(c.req.raw, c.env.OAUTH_PROVIDER)
+  const parsed = await parseAuthorization(c, c.req.raw, locale, c.env.OAUTH_PROVIDER)
   if (parsed instanceof Response) return parsed
   const copy = authorizationCopy(locale)
   if (!await isMcpEnabled(c.env.DB)) {
     return html(c, errorPage(copy.mcpDisabled, locale, c.req.url), 403)
   }
-  const client = await c.env.OAUTH_PROVIDER!.lookupClient(parsed.clientId)
-  if (!client) return html(c, errorPage(copy.unknownClient, locale, c.req.url), 400)
+  const client = await c.env.OAUTH_PROVIDER!.lookupClient(parsed.request.clientId)
+  if (!client) return html(c, errorPage(copy.unknownClient, locale, c.req.url, copy.apiKeyFallbackHint), 400)
   const csrf = randomToken()
   setCookie(c, CSRF_COOKIE, csrf, {
     path: '/authorize',
@@ -48,17 +51,18 @@ mcpAuthorizeRoutes.get('/authorize', async (c) => {
   })
   c.header('Cache-Control', 'no-store')
   const user = c.get('user')
-  return html(c, user
-    ? consentPage({
-        client,
-        request: parsed,
-        csrf,
-        userName: user.name || user.login,
-        action: new URL(c.req.url).pathname + new URL(c.req.url).search,
-        locale,
-        currentUrl: c.req.url,
-      })
-    : loginPage(client.clientName || 'MCP client', locale, c.req.url), 200)
+  if (!user) return html(c, loginPage(client.clientName || 'MCP client', locale, c.req.url), 200)
+  const preferences = await getMcpPreferences(c.env.DB, user.id)
+  return html(c, consentPage({
+    client,
+    scopeResolution: parsed.scopeResolution,
+    preferences,
+    csrf,
+    userName: user.name || user.login,
+    action: new URL(c.req.url).pathname + new URL(c.req.url).search,
+    locale,
+    currentUrl: c.req.url,
+  }), 200)
 })
 
 mcpAuthorizeRoutes.post('/authorize', async (c) => {
@@ -70,8 +74,9 @@ mcpAuthorizeRoutes.post('/authorize', async (c) => {
   if (!await isMcpEnabled(c.env.DB)) {
     return html(c, errorPage(copy.mcpDisabled, locale, c.req.url), 403)
   }
-  const parsed = await parseAuthorization(c.req.raw, c.env.OAUTH_PROVIDER)
-  if (parsed instanceof Response) return parsed
+  const parsedResult = await parseAuthorization(c, c.req.raw, locale, c.env.OAUTH_PROVIDER)
+  if (parsedResult instanceof Response) return parsedResult
+  const parsed = parsedResult.request
   const body = await readUrlEncodedFormWithinLimit(c.req, FORM_BODY_LIMITS.authorization)
   const submittedCsrf = body.get('csrf') ?? ''
   const storedCsrf = getCookie(c, CSRF_COOKIE) ?? ''
@@ -92,7 +97,7 @@ mcpAuthorizeRoutes.post('/authorize', async (c) => {
     )
   }
   const client = await c.env.OAUTH_PROVIDER!.lookupClient(parsed.clientId)
-  if (!client) return html(c, errorPage(copy.unknownClient, locale, c.req.url), 400)
+  if (!client) return html(c, errorPage(copy.unknownClient, locale, c.req.url, copy.apiKeyFallbackHint), 400)
   const selected = body.getAll('scope').filter((scope) =>
     (MCP_SUPPORTED_SCOPES as readonly string[]).includes(scope),
   )
@@ -118,31 +123,39 @@ mcpAuthorizeRoutes.post('/authorize', async (c) => {
   )
 })
 
+interface ParsedAuthorization {
+  request: AuthRequest
+  scopeResolution: Extract<McpScopeResolution, { ok: true }>
+}
+
 async function parseAuthorization(
+  c: Context<AppBindings>,
   request: Request,
+  locale: AppLocale,
   oauth = undefined as AppBindings['Bindings']['OAUTH_PROVIDER'],
-): Promise<AuthRequest | Response> {
-  if (!oauth) return new Response('OAuth is unavailable', { status: 503 })
+): Promise<ParsedAuthorization | Response> {
+  const copy = authorizationCopy(locale)
+  if (!oauth) return html(c, errorPage(copy.oauthUnavailable, locale, request.url, copy.apiKeyFallbackHint), 503)
   try {
     const parsed = await oauth.parseAuthRequest(request)
-    const unsupported = parsed.scope.filter(
-      (scope) => scope !== 'offline_access' && !(MCP_SUPPORTED_SCOPES as readonly string[]).includes(scope),
-    )
-    if (unsupported.length) {
+    const resolution = resolveMcpRequestedScopes(parsed.scope)
+    if (!resolution.ok) {
       return Response.redirect(
         oauthErrorRedirect(
           parsed,
           'invalid_scope',
-          `Unsupported scope: ${unsupported.join(' ')}`,
+          `Unsupported scope: ${resolution.unsupported.join(' ')}. Supported scopes: ${MCP_SUPPORTED_SCOPES.join(' ')}`,
           authorizationIssuer(request, parsed),
         ),
         302,
       )
     }
-    return parsed
+    return { request: parsed, scopeResolution: resolution }
   } catch (error) {
     if (!(error instanceof AuthorizationError)) throw error
-    if (!error.redirectUri) return new Response(error.description, { status: 400 })
+    if (!error.redirectUri) {
+      return html(c, errorPage(error.description, locale, request.url, copy.apiKeyFallbackHint), 400)
+    }
     const redirect = new URL(error.redirectUri)
     redirect.searchParams.set('error', error.code)
     redirect.searchParams.set('error_description', error.description)
@@ -182,16 +195,18 @@ function oauthErrorRedirect(
 
 function consentPage(input: {
   client: ClientInfo
-  request: AuthRequest
+  scopeResolution: Extract<McpScopeResolution, { ok: true }>
+  preferences: McpPreferences
   csrf: string
   userName: string
   action: string
   locale: AppLocale
   currentUrl: string
 }): string {
-  const requested = new Set(input.request.scope.length ? input.request.scope : [MCP_SCOPES.read])
-  const wantsWrite = requested.has(MCP_SCOPES.write)
-  const wantsTrash = requested.has(MCP_SCOPES.trash)
+  const isDefault = input.scopeResolution.mode === 'default'
+  const requested = new Set(input.scopeResolution.scopes)
+  const showWrite = input.preferences.writeEnabled && (isDefault || requested.has(MCP_SCOPES.write))
+  const showTrash = input.preferences.trashEnabled && (isDefault || requested.has(MCP_SCOPES.trash))
   const copy = authorizationCopy(input.locale)
   const clientName = escapeHtml(input.client.clientName || copy.mcpClient)
   return page(`
@@ -216,8 +231,8 @@ function consentPage(input: {
               <input class="switch" type="checkbox" checked disabled aria-label="${copy.readRequiredAria}">
             </label>
             <input type="hidden" name="scope" value="${MCP_SCOPES.read}">
-            ${wantsWrite ? permission(MCP_SCOPES.write, copy.writeTitle, copy.writeDetail, true) : ''}
-            ${wantsTrash ? permission(MCP_SCOPES.trash, copy.trashTitle, copy.trashDetail, false) : ''}
+            ${showWrite ? permission(MCP_SCOPES.write, copy.writeTitle, copy.writeDetail, true) : ''}
+            ${showTrash ? permission(MCP_SCOPES.trash, copy.trashTitle, copy.trashDetail, false) : ''}
           </div>
         </section>
         <section class="form-section" aria-labelledby="privacy-title">
@@ -251,40 +266,73 @@ function loginPage(clientName: string, locale: AppLocale, currentUrl: string): s
         </div>
       </section>
       <form id="login" class="login-form">
-        <section class="form-section" aria-labelledby="account-title">
+        <section id="credentials" class="form-section" aria-labelledby="account-title">
           <h2 id="account-title">${copy.inkstoneAccount}</h2>
           <label class="field"><span>${copy.username}</span><input name="username" autocomplete="username" maxlength="32" required autofocus></label>
           <label class="field"><span>${copy.password}</span><input name="password" type="password" autocomplete="current-password" maxlength="${LIMITS.passwordMaxLength}" required></label>
         </section>
+        <section id="totp" class="form-section" aria-labelledby="totp-title" hidden>
+          <h2 id="totp-title">${copy.twoFactorTitle}</h2>
+          <label class="field"><span>${copy.twoFactorCode}</span><input id="totp-code" name="code" autocomplete="one-time-code" inputmode="text" maxlength="64" placeholder="${escapeHtml(copy.twoFactorPlaceholder)}"></label>
+        </section>
         <p id="error" class="error" role="alert"></p>
-        <button class="primary wide" type="submit">${copy.signInContinue}</button>
+        <button id="login-submit" class="primary wide" type="submit">${copy.signInContinue}</button>
       </form>
       <p class="foot">${copy.needAccount}</p>
     </div>
     <script>
-      document.getElementById('login').addEventListener('submit', async (event) => {
+      let challengeToken = '';
+      const loginForm = document.getElementById('login');
+      const credentialsSection = document.getElementById('credentials');
+      const totpSection = document.getElementById('totp');
+      const totpInput = document.getElementById('totp-code');
+      const submitButton = document.getElementById('login-submit');
+      const errorBox = document.getElementById('error');
+      loginForm.addEventListener('submit', async (event) => {
         event.preventDefault();
-        const form = new FormData(event.currentTarget);
-        const button = event.currentTarget.querySelector('button');
-        const error = document.getElementById('error');
-        button.disabled = true; error.textContent = '';
+        const form = new FormData(loginForm);
+        submitButton.disabled = true; errorBox.textContent = '';
         try {
+          if (challengeToken) {
+            const response = await fetch('/api/auth/totp/login', {
+              method: 'POST', credentials: 'same-origin',
+              headers: {'Content-Type':'application/json','X-Inkstone-Client':'1'},
+              body: JSON.stringify({challengeToken, code: String(form.get('code') || '').trim()})
+            });
+            if (!response.ok) {
+              const body = await response.json().catch(() => null);
+              throw new Error(body?.error?.message || ${JSON.stringify(copy.twoFactorFailed)});
+            }
+            location.reload();
+            return;
+          }
           const response = await fetch('/api/auth/login', {
             method: 'POST', credentials: 'same-origin',
             headers: {'Content-Type':'application/json','X-Inkstone-Client':'1'},
             body: JSON.stringify({username: form.get('username'), password: form.get('password')})
           });
+          const body = await response.json().catch(() => null);
           if (!response.ok) {
-            const body = await response.json().catch(() => null);
             throw new Error(body?.error?.message || ${JSON.stringify(copy.signInFailed)});
           }
+          if (body?.twoFactorRequired && body?.challengeToken) {
+            challengeToken = body.challengeToken;
+            credentialsSection.hidden = true;
+            credentialsSection.querySelectorAll('input').forEach((input) => { input.required = false; input.disabled = true; });
+            totpSection.hidden = false;
+            totpInput.required = true;
+            totpInput.focus();
+            submitButton.textContent = ${JSON.stringify(copy.verifyContinue)};
+            submitButton.disabled = false;
+            return;
+          }
           location.reload();
-        } catch (reason) { error.textContent = reason.message || ${JSON.stringify(copy.signInFailed)}; button.disabled = false; }
+        } catch (reason) { errorBox.textContent = reason.message || ${JSON.stringify(copy.signInFailed)}; submitButton.disabled = false; }
       });
     </script>`, locale, currentUrl)
 }
 
-function errorPage(message: string, locale: AppLocale, currentUrl: string): string {
+function errorPage(message: string, locale: AppLocale, currentUrl: string, hint?: string): string {
   const copy = authorizationCopy(locale)
   return page(`
     <div class="panel-body">
@@ -292,6 +340,7 @@ function errorPage(message: string, locale: AppLocale, currentUrl: string): stri
         <span class="brand-mark">${logoMark()}</span>
         <div class="request-copy"><h1>${copy.authorizationFailed}</h1><p>${escapeHtml(message)}</p></div>
       </section>
+      ${hint ? `<section class="form-section"><div class="privacy-row"><p>${escapeHtml(hint)}</p></div></section>` : ''}
       <div class="actions"><a class="primary link" href="/">${copy.openInkstone}</a></div>
     </div>`, locale, currentUrl)
 }
@@ -326,12 +375,19 @@ function authorizationCopy(locale: AppLocale) {
       username: '用户名',
       password: '密码',
       signInContinue: '登录并继续',
+      verifyContinue: '\u9a8c\u8bc1\u5e76\u7ee7\u7eed',
+      twoFactorTitle: '\u4e24\u6b65\u9a8c\u8bc1',
+      twoFactorCode: '\u9a8c\u8bc1\u7801\u6216\u6062\u590d\u7801',
+      twoFactorPlaceholder: '6 \u4f4d\u9a8c\u8bc1\u7801\u6216\u6062\u590d\u7801',
+      twoFactorFailed: '\u9a8c\u8bc1\u5931\u8d25',
       needAccount: '还没有账户？请先在另一个标签页打开 Inkstone。',
       signInFailed: '登录失败',
       authorizationFailed: '授权失败',
       openInkstone: '打开 Inkstone',
       mcpDisabled: 'MCP 已在 Inkstone 设置中停用。',
+      oauthUnavailable: '\u5f53\u524d\u90e8\u7f72\u672a\u542f\u7528 OAuth \u670d\u52a1\u3002',
       unknownClient: '未知的 OAuth 客户端。',
+      apiKeyFallbackHint: '\u5982\u679c\u5f53\u524d Agent \u4e0d\u652f\u6301 OAuth 2.1\uff08PKCE + \u52a8\u6001\u5ba2\u6237\u7aef\u6ce8\u518c\uff09\uff0c\u8bf7\u6253\u5f00 Inkstone\u300c\u8bbe\u7f6e → MCP\u300d\u521b\u5efa\u9759\u6001 API \u5bc6\u94a5\uff08ink_...\uff09\uff0c\u5e76\u4f7f\u7528\u8bf7\u6c42\u5934 Authorization: Bearer <API_KEY> \u76f4\u63a5\u8fde\u63a5\u3002',
       sessionExpired: 'Inkstone 会话已过期，请登录后重试。',
     }
   }
@@ -363,12 +419,19 @@ function authorizationCopy(locale: AppLocale) {
     username: 'Username',
     password: 'Password',
     signInContinue: 'Sign in and continue',
+    verifyContinue: 'Verify and continue',
+    twoFactorTitle: 'Two-factor authentication',
+    twoFactorCode: 'Authenticator or recovery code',
+    twoFactorPlaceholder: '6-digit code or recovery code',
+    twoFactorFailed: 'Verification failed',
     needAccount: 'Need an account? Open Inkstone in another tab first.',
     signInFailed: 'Sign-in failed',
     authorizationFailed: 'Authorization failed',
     openInkstone: 'Open Inkstone',
     mcpDisabled: 'MCP is disabled in Inkstone settings.',
+    oauthUnavailable: 'OAuth service is unavailable on this deployment.',
     unknownClient: 'Unknown OAuth client.',
+    apiKeyFallbackHint: 'If this agent does not support OAuth 2.1 (PKCE + dynamic client registration), open Inkstone Settings → MCP to create a static API key (ink_...) and connect with Authorization: Bearer <API_KEY>.',
     sessionExpired: 'Your Inkstone session expired. Sign in and try again.',
   }
 }

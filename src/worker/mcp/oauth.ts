@@ -40,18 +40,12 @@ export class InkstoneMcpApi extends WorkerEntrypoint<Env, McpAuthProps> {
         legacy: 'stateless',
         responseMode: 'auto',
         corsOptions: {
-          origin,
-          headers: 'Authorization, Content-Type, MCP-Protocol-Version, MCP-Session-Id',
-          exposeHeaders: 'MCP-Protocol-Version, MCP-Session-Id',
+          origin: request.headers.get('Origin') || '*',
+          headers: 'Authorization, Content-Type, Accept, MCP-Protocol-Version, MCP-Session-Id, Last-Event-ID',
+          exposeHeaders: 'MCP-Protocol-Version, MCP-Session-Id, WWW-Authenticate',
         },
         allowedHostnames: [...new Set([requestUrl.hostname, canonicalHost])],
-        allowedOriginHostnames: [...new Set([
-          requestUrl.hostname,
-          canonicalHost,
-          'localhost',
-          '127.0.0.1',
-          '::1',
-        ])],
+        allowedOriginHostnames: '*',
       },
     )
     return handler(request, this.env, this.ctx)

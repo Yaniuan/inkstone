@@ -109,13 +109,26 @@ export function createApp() {
   app.route('/s', sharePageRoutes)
   app.route('/', mcpAuthorizeRoutes)
 
+  app.all('/.well-known/*', () => {
+    throw ApiError.notFound('Metadata endpoint not found')
+  })
 
   app.all('*', (c) => c.env.ASSETS.fetch(c.req.raw))
 
   return app
 }
 
-function authorizationFormAction(requestUrl: string, response: Response): string {
+const BLOCKED_REDIRECT_SCHEMES = new Set([
+  'javascript:',
+  'data:',
+  'vbscript:',
+  'blob:',
+  'file:',
+  'about:',
+])
+const SAFE_CUSTOM_SCHEME_RE = /^[a-z][a-z0-9+.-]*:$/i
+
+export function authorizationFormAction(requestUrl: string, response: Response): string {
   const sources = ["'self'"]
   const url = new URL(requestUrl)
   if (url.pathname !== '/authorize' || response.status !== 200 ||
@@ -126,8 +139,11 @@ function authorizationFormAction(requestUrl: string, response: Response): string
   if (!redirectUri) return sources.join(' ')
   try {
     const callback = new URL(redirectUri)
-    if ((callback.protocol === 'http:' || callback.protocol === 'https:') && callback.origin !== url.origin) {
-      sources.push(callback.origin)
+    const protocol = callback.protocol.toLowerCase()
+    if (protocol === 'http:' || protocol === 'https:') {
+      if (callback.origin !== url.origin) sources.push(callback.origin)
+    } else if (SAFE_CUSTOM_SCHEME_RE.test(protocol) && !BLOCKED_REDIRECT_SCHEMES.has(protocol)) {
+      sources.push(protocol)
     }
   } catch {
   }

@@ -8,6 +8,33 @@ export const MCP_SCOPES = {
 
 export const MCP_SUPPORTED_SCOPES = Object.values(MCP_SCOPES)
 
+const MCP_SUPPORTED_SCOPE_SET = new Set<string>(MCP_SUPPORTED_SCOPES)
+
+const MCP_COMPAT_IGNORED_SCOPES = new Set([
+  'offline_access',
+  'openid',
+  'profile',
+  'email',
+  'mcp',
+  'mcp:tools',
+  'claudeai',
+])
+
+export type McpScopeResolution =
+  | { ok: true; mode: 'default'; scopes: string[] }
+  | { ok: true; mode: 'explicit'; scopes: string[] }
+  | { ok: false; unsupported: string[] }
+
+export function resolveMcpRequestedScopes(requestedScopes: readonly string[]): McpScopeResolution {
+  const unique = [...new Set(requestedScopes.map((scope) => scope.trim()).filter(Boolean))]
+  if (unique.length === 0) return { ok: true, mode: 'default', scopes: [] }
+  const supported = unique.filter((scope) => MCP_SUPPORTED_SCOPE_SET.has(scope))
+  if (supported.length > 0) return { ok: true, mode: 'explicit', scopes: supported }
+  const unsupported = unique.filter((scope) => !MCP_COMPAT_IGNORED_SCOPES.has(scope))
+  if (unsupported.length === 0) return { ok: true, mode: 'default', scopes: [] }
+  return { ok: false, unsupported }
+}
+
 const MCP_ENABLED_KEY = 'mcp-enabled-v1'
 
 export interface McpPreferences {

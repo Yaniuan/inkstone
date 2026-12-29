@@ -9,7 +9,7 @@ import { purgeRevokedMcpApiKeys } from './mcp/api-keys'
 import { purgeExpiredMcpOperations } from './mcp/operations'
 import { purgeExpiredOperationalData } from './lib/maintenance'
 import { ApiError } from './lib/errors'
-import { normalizeRepeatedOAuthResource } from './lib/oauth-request'
+import { normalizeMcpOAuthRequest } from './lib/oauth-request'
 
 export { SyncHub } from './realtime/sync-hub'
 export { CredentialVault } from './durable/credential-vault'
@@ -21,12 +21,13 @@ export { CredentialVault } from './durable/credential-vault'
 // without that flag to keep codex compatible; the standard RFC 9207 `iss`
 // parameter is still appended to callbacks for conforming clients.
 const OAUTH_AUTHORIZATION_SERVER_METADATA = '/.well-known/oauth-authorization-server'
+const OAUTH_AUTHORIZATION_SERVER_MCP_METADATA = '/.well-known/oauth-authorization-server/mcp'
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     let oauthRequest: Request
     try {
-      oauthRequest = await normalizeRepeatedOAuthResource(request)
+      oauthRequest = await normalizeMcpOAuthRequest(request, env.PUBLIC_URL)
     } catch (error) {
       if (!(error instanceof ApiError)) throw error
       return Response.json(
@@ -35,7 +36,9 @@ export default {
       )
     }
     const provider = createOAuthProvider(oauthRequest, env)
-    if (new URL(oauthRequest.url).pathname === OAUTH_AUTHORIZATION_SERVER_METADATA) {
+    const pathname = new URL(oauthRequest.url).pathname
+    if (pathname === OAUTH_AUTHORIZATION_SERVER_METADATA ||
+        pathname === OAUTH_AUTHORIZATION_SERVER_MCP_METADATA) {
       return oauthMetadataWithoutIssParameter(provider, oauthRequest, env, ctx)
     }
     return provider.fetch(oauthRequest, env, ctx)
@@ -64,7 +67,11 @@ async function oauthMetadataWithoutIssParameter(
   env: Env,
   ctx: ExecutionContext,
 ): Promise<Response> {
-  const response = await provider.fetch(request, env, ctx)
+  const url = new URL(request.url)
+  const metadataRequest = url.pathname === OAUTH_AUTHORIZATION_SERVER_MCP_METADATA
+    ? new Request(new URL(OAUTH_AUTHORIZATION_SERVER_METADATA + url.search, url.origin), request)
+    : request
+  const response = await provider.fetch(metadataRequest, env, ctx)
   const contentType = response.headers.get('Content-Type') ?? ''
   if (!response.ok || !contentType.includes('application/json')) return response
   const metadata = (await response.json()) as Record<string, unknown>

@@ -524,8 +524,11 @@ export function McpSettings() {
         <h3 className="mb-2 px-1 text-[11px] font-semibold tracking-[0.06em] text-[var(--text-quaternary)]">
           {t('settings.mcp_connect_clients')}
         </h3>
-        <p className="mb-3 px-1 text-[11.5px] leading-relaxed text-[var(--text-tertiary)]">
+        <p className="mb-2 px-1 text-[11.5px] leading-relaxed text-[var(--text-tertiary)]">
           {t('settings.mcp_connect_desc')}
+        </p>
+        <p className="mb-3 px-1 text-[10.5px] leading-relaxed text-[var(--text-quaternary)]">
+          {t('settings.mcp_connect_fallback_hint')}
         </p>
         <div className="space-y-2">
           {snippets.map((snippet) => (
@@ -625,6 +628,14 @@ function clientSnippets(info: McpSettingsInfo): Array<{ id: string; name: string
     headers: { Authorization: 'Bearer <API_KEY>' },
   })
   return [
+    {
+      id: 'url-oauth',
+      name: t('settings.mcp_url_oauth_client'),
+      value: t('settings.mcp_url_oauth_snippet', {
+        endpoint,
+        mcpJson: JSON.stringify({ mcpServers: { inkstone: { url: endpoint } } }, null, 2),
+      }),
+    },
     {
       id: 'codex',
       name: 'Codex',

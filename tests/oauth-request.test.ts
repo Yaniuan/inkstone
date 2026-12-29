@@ -1,6 +1,9 @@
 // @vitest-environment node
 import { expect, it, vi } from 'vitest'
-import { normalizeRepeatedOAuthResource } from '../src/worker/lib/oauth-request'
+import {
+  normalizeMcpOAuthRequest,
+  normalizeRepeatedOAuthResource,
+} from '../src/worker/lib/oauth-request'
 import { FORM_BODY_LIMITS } from '../src/worker/lib/request'
 
 function tokenRequest(body: string, headers = {}) {
@@ -44,4 +47,35 @@ it('keeps normal token forms readable and collapses identical resources', async 
 it('preserves different resource values for the provider to validate', async () => {
   const request = await normalizeRepeatedOAuthResource(tokenRequest('resource=a&resource=b'))
   expect(new URLSearchParams(await request.text()).getAll('resource')).toEqual(['a', 'b'])
+})
+
+it('normalizes trailing slashes on MCP and discovery endpoints', async () => {
+  const mcp = await normalizeMcpOAuthRequest(new Request('https://inkstone.test/mcp/', { method: 'POST', body: '{}' }))
+  expect(new URL(mcp.url).pathname).toBe('/mcp')
+  expect(await mcp.text()).toBe('{}')
+
+  const prm = await normalizeMcpOAuthRequest(new Request('https://inkstone.test/.well-known/oauth-protected-resource/mcp/'))
+  expect(new URL(prm.url).pathname).toBe('/.well-known/oauth-protected-resource/mcp')
+
+  const asMeta = await normalizeMcpOAuthRequest(new Request('https://inkstone.test/.well-known/oauth-authorization-server/mcp/'))
+  expect(new URL(asMeta.url).pathname).toBe('/.well-known/oauth-authorization-server/mcp')
+})
+
+it('normalizes trailing slashes on canonical MCP resource values', async () => {
+  const auth = await normalizeMcpOAuthRequest(
+    new Request('https://inkstone.test/authorize?resource=https%3A%2F%2Finkstone.test%2Fmcp%2F&resource=https%3A%2F%2Finkstone.test%2Fmcp'),
+  )
+  expect(new URL(auth.url).searchParams.getAll('resource')).toEqual(['https://inkstone.test/mcp'])
+
+  const token = await normalizeMcpOAuthRequest(
+    tokenRequest('grant_type=authorization_code&resource=https%3A%2F%2Finkstone.test%2Fmcp%2F'),
+    'https://inkstone.test',
+  )
+  expect(new URLSearchParams(await token.text()).getAll('resource')).toEqual(['https://inkstone.test/mcp'])
+
+  const customPublic = await normalizeMcpOAuthRequest(
+    new Request('https://worker.internal/authorize?resource=https%3A%2F%2Fnotes.example%2Fmcp%2F'),
+    'https://notes.example',
+  )
+  expect(new URL(customPublic.url).searchParams.getAll('resource')).toEqual(['https://notes.example/mcp'])
 })
