@@ -24,14 +24,9 @@ vi.mock('@cloudflare/workers-oauth-provider', () => ({
 }))
 
 import { AuthorizationError } from '@cloudflare/workers-oauth-provider'
-import { authorizationFormAction, createApp } from '../src/worker/app'
+import { createApp, formActionPolicy } from '../src/worker/app'
 import { resolveMcpRequestedScopes } from '../src/worker/mcp/settings'
 import { mcpAuthorizeRoutes } from '../src/worker/routes/mcp-authorize'
-
-const htmlResponse = () => new Response('<html></html>', {
-  status: 200,
-  headers: { 'Content-Type': 'text/html; charset=utf-8' },
-})
 
 function mockDb(metaValue: string | null = '1') {
   return {
@@ -43,41 +38,41 @@ function mockDb(metaValue: string | null = '1') {
   } as unknown as D1Database
 }
 
-describe('authorizationFormAction', () => {
-  it('allows same-origin, external https, and loopback http callbacks', () => {
-    expect(authorizationFormAction(
-      'https://inkstone.test/authorize?redirect_uri=https%3A%2F%2Finkstone.test%2Fcb',
-      htmlResponse(),
-    )).toBe("'self'")
-
-    expect(authorizationFormAction(
-      'https://inkstone.test/authorize?redirect_uri=https%3A%2F%2Fclaude.ai%2Fapi%2Fmcp%2Fauth_callback',
-      htmlResponse(),
-    )).toBe("'self' https://claude.ai")
-
-    expect(authorizationFormAction(
-      'https://inkstone.test/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A54321%2Fcallback',
-      htmlResponse(),
-    )).toBe("'self' http://127.0.0.1:54321")
+describe('formActionPolicy', () => {
+  it('omits form-action on /authorize and keeps self on other routes', () => {
+    expect(formActionPolicy('https://inkstone.test/authorize?client_id=abc')).toBeNull()
+    expect(formActionPolicy('https://inkstone.test/api/health')).toBe("'self'")
+    expect(formActionPolicy('https://inkstone.test/')).toBe("'self'")
   })
 
-  it('allows safe custom desktop URI schemes and blocks dangerous schemes', () => {
-    for (const scheme of ['cursor://cb', 'vscode://cb', 'antigravity://cb']) {
-      const encoded = encodeURIComponent(scheme)
-      const expectedScheme = scheme.slice(0, scheme.indexOf(':') + 1)
-      expect(authorizationFormAction(
-        `https://inkstone.test/authorize?redirect_uri=${encoded}`,
-        htmlResponse(),
-      )).toBe(`'self' ${expectedScheme}`)
-    }
+  it('omits form-action from /authorize CSP header while keeping it elsewhere', async () => {
+    const app = createApp()
+    const wellKnown = await app.fetch(
+      new Request('https://inkstone.test/.well-known/openid-configuration'),
+      { ASSETS: { fetch: vi.fn() } } as never,
+    )
+    expect(wellKnown.headers.get('Content-Security-Policy')).toContain("form-action 'self'")
+    expect(wellKnown.headers.get('Content-Security-Policy')).toContain("frame-ancestors 'none'")
 
-    for (const scheme of ['javascript:alert(1)', 'data:text/html,hi', 'vbscript:x', 'blob:https://a/b', 'file:///etc/passwd', 'about:blank']) {
-      const encoded = encodeURIComponent(scheme)
-      expect(authorizationFormAction(
-        `https://inkstone.test/authorize?redirect_uri=${encoded}`,
-        htmlResponse(),
-      )).toBe("'self'")
-    }
+    const authorize = await app.fetch(
+      new Request('https://inkstone.test/authorize?client_id=test'),
+      {
+        DB: {
+          ...mockDb('1'),
+          batch: async () => [],
+          exec: async () => ({ count: 0, duration: 0 }),
+        },
+        OAUTH_PROVIDER: {
+          parseAuthRequest: async () => {
+            throw new AuthorizationError('invalid_request', 'Missing redirect_uri')
+          },
+        },
+      } as never,
+    )
+    const csp = authorize.headers.get('Content-Security-Policy') ?? ''
+    expect(csp).not.toContain('form-action')
+    expect(csp).toContain("default-src 'self'")
+    expect(csp).toContain("frame-ancestors 'none'")
   })
 })
 
